@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>RUNNING</title>
+<style>body{font:13px/1.7 ui-monospace,Consolas,monospace;padding:16px;color:#1A1A1A}pre{white-space:pre-wrap;margin:0}</style>
+</head>
+<body>
+<pre id="out">RUNNING</pre>
+<div id="host" style="position:absolute;left:-20000px;top:0"></div>
+<script>
+// 阶段 5 回归：EPUB / ODT / HTML / RTF / FB2 解析与导入链路
+const APP = encodeURI('../../有声书自由.html');
+const lines = [], results = [];
+let frame = null;
+
+function rec(ok, msg, extra) {
+  results.push({ ok: !!ok, msg: msg });
+  lines.push((ok ? 'PASS  ' : 'FAIL  ') + msg + (extra !== undefined ? '   [' + extra + ']' : ''));
+  paint();
+}
+function note(msg) { lines.push('····  ' + msg); paint(); }
+function paint() { document.getElementById('out').textContent = lines.join('\n'); }
+function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
+async function until(fn, ms) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < (ms || 10000)) {
+    try { if (fn()) return true; } catch (e) {}
+    await wait(60);
+  }
+  return false;
+}
+async function mount() {
+  if (frame) { try { frame.remove(); } catch (e) {} frame = null; await wait(150); }
+  return new Promise(resolve => {
+    const f = document.createElement('iframe');
+    f.width = '1280'; f.height = '900'; f.style.border = '0';
+    f.onload = () => resolve(f);
+    f.src = APP;
+    document.getElementById('host').appendChild(f);
+    frame = f;
+  });
+}
+function W() { return frame && frame.contentWindow; }
+async function ready() {
+  // 就绪 = 解析接口已暴露且 renderShelf 跑过；不要求书架非空（内置演示书已撤下）
+  return until(() => {
+    const w = W();
+    if (!(w && w.__abf && w.__abf.readEpubBytes && w.__abf.state
+      && Array.isArray(w.__abf.state.books))) return false;
+    const shelf = w.document.getElementById('shelf');
+    return !!shelf && shelf.children.length > 0;
+  }, 12000);
+}
+
+// ---- 内存里造一个未压缩的 zip，用来喂给解析器 ----
+function buildStoredZip(entries) {
+  const enc = new TextEncoder();
+  const files = entries.map(e => ({
+    name: enc.encode(e.name),
+    data: typeof e.data === 'string' ? enc.encode(e.data) : e.data,
+  }));
+  const chunks = [], heads = [];
+  let offset = 0;
+  files.forEach(f => {
+    const lh = new Uint8Array(30 + f.name.length);
+    const dv = new DataView(lh.buffer);
+    dv.setUint32(0, 0x04034b50, true);
+    dv.setUint16(4, 20, true);
+    dv.setUint16(8, 0, true);              // method = 0（store）
+    dv.setUint32(18, f.data.length, true);
+    dv.setUint32(22, f.data.length, true);
+    dv.setUint16(26, f.name.length, true);
+    lh.set(f.name, 30);
+    chunks.push(lh, f.data);
+    heads.push({ offset: offset, name: f.name, size: f.data.length });
+    offset += lh.length + f.data.length;
+  });
+  const cdStart = offset;
+  files.forEach((f, i) => {
+    const cd = new Uint8Array(46 + f.name.length);
+    const dv = new DataView(cd.buffer);
+    dv.setUint32(0, 0x02014b50, true);
+    dv.setUint16(4, 20, true);
+    dv.setUint16(6, 20, true);
+    dv.setUint16(10, 0, true);
+    dv.setUint32(20, f.data.length, true);
+    dv.setUint32(24, f.data.length, true);
+    dv.setUint16(28, f.name.length, true);
+    dv.setUint32(42, heads[i].offset, true);
+    cd.set(f.name, 46);
+    chunks.push(cd);
+    offset += cd.length;
+  });
+  const eocd = new Uint8Array(22);
+  const dv = new DataView(eocd.buffer);
+  dv.setUint32(0, 0x06054b50, true);
+  dv.setUint16(8, files.length, true);
+  dv.setUint16(10, files.length, true);
+  dv.setUint32(12, offset - cdStart, true);
+  dv.setUint32(16, cdStart, true);
+  chunks.push(eocd);
+  const total = chunks.reduce((n, c) => n + c.length, 0);
+  const out = new Uint8Array(total);
+  let p = 0;
+  chunks.forEach(c => { out.set(c, p); p += c.length; });
+  return out;
+}
+// GBK 汉字 → RTF 的 \'hh 片段
+function gbkRtf(str) { return str; }
+
+(async function run() {
+  try {
+    await mount();
+    const okReady = await ready();
+    rec(okReady, '应用启动并暴露多格式解析接口');
+    if (!okReady) throw new Error('应用没有初始化完成');
+    const w = W();
+    const A = w.__abf;
+    const doc = w.document;
+    const q = sel => doc.querySelector(sel);
+
+    // ===== 1. 通用 ZIP 层 =====
+    const zipBytes = buildStoredZip([
+      { name: 'mimetype', data: 'application/epub+zip' },
+      { name: 'dir/note.txt', data: '压缩包里的文字' },
+    ]);
+    const zip = A.zipOpenBytes(zipBytes);
+    rec(zip.has('mimetype') && zip.has('dir/note.txt'), '通用 ZIP 层能列出条目', zip.names().join(','));
+    rec((await zip.text('mimetype')) === 'application/epub+zip', 'ZIP 条目能正确解出文本');
+    rec((await zip.text('dir/note.txt')) === '压缩包里的文字', '中文条目内容无损');
+    rec((await zip.get('不存在.txt')) === null, '取不到条目时返回 null，不抛错');
+
+    // ===== 2. HTML / XHTML =====
+    const html = '<html><head><title>网页标题</title><style>p{color:red}</style></head><body>'
+      + '<h1>第一章 起</h1><p>第一段<br>第二行</p>'
+      + '<table><tr><td>甲</td><td>乙</td></tr></table>'
+      + '<script>var a = 1;<\/script><div>结尾</div></body></html>';
+    const hLines = A.htmlToLines(html);
+    rec(hLines.some(l => l === '\u0002第一章 起'), 'h1 转成带分章标记的标题行');
+    rec(hLines.indexOf('第二行') > hLines.indexOf('第一段'), '<br> 会把一行拆成两行');
+    rec(hLines.some(l => l === '甲 ｜ 乙'), '表格单元格用「｜」连成一行');
+    rec(hLines.some(l => l === '结尾'), '普通 div 仍能取到文字');
+    rec(!hLines.join('').includes('color:red') && !hLines.join('').includes('var a'), 'style / script 内容不混进正文');
+    rec(!hLines.join('').includes('网页标题'), 'head 里的 title 不会读出来');
+
+    // ===== 3. ODT =====
+    const odtXml = '<office:document-content><office:body><office:text>'
+      + '<text:h text:outline-level="1">第一章 标题</text:h>'
+      + '<text:p>第一段</text:p>'
+      + '<text:p>第二段<text:tab/>带制表</text:p>'
+      + '<table:table><table:table-row>'
+      + '<table:table-cell><text:p>甲</text:p></table:table-cell>'
+      + '<table:table-cell><text:p>乙</text:p></table:table-cell>'
+      + '</table:table-row></table:table>'
+      + '</office:text></office:body></office:document-content>';
+    const oLines = A.extractOdtText(odtXml);
+    rec(oLines[0] === '\u0002第一章 标题', 'ODT 标题（text:h）带分章标记', oLines[0]);
+    rec(oLines.indexOf('第一段') >= 0 && oLines.indexOf('第二段\t带制表') >= 0, 'ODT 段落与制表符解析正确');
+    rec(oLines.some(l => l === '甲 ｜ 乙'), 'ODT 表格按行输出');
+    rec(oLines.filter(l => l.indexOf('甲') >= 0).length === 1, '表格里的段落不会重复输出');
+
+    // ===== 4. RTF =====
+    const rtfSrc = '{\\rtf1\\ansi\\ansicpg936{\\fonttbl{\\f0 SimSun;}}'
+      + '\\f0 \\\'B5\\\'DA\\\'D2\\\'BB\\\'D5\\\'C2\\par '
+      + '\\\'D5\\\'FD\\\'CE\\\'C4\\par '
+      + '{\\*\\generator Microsoft Word;}\\par}';
+    const rtfBytes = new TextEncoder().encode(rtfSrc);
+    const rLines = A.extractRtfText(rtfBytes);
+    rec(rLines[0] === '第一章', 'RTF 的 GBK 双字节汉字正确解码', rLines[0]);
+    rec(rLines[1] === '正文', 'RTF 第二段正确', rLines[1]);
+    rec(!rLines.join('').includes('generator') && !rLines.join('').includes('SimSun'), 'RTF 字体表 / 生成器信息被跳过');
+    const escapeRtf = new TextEncoder().encode('{\\rtf1\\ansi\\ansicpg936 back \\\\ slash\\par}');
+    rec(A.extractRtfText(escapeRtf)[0] === 'back \\ slash', 'RTF 反斜杠转义能还原', A.extractRtfText(escapeRtf)[0]);
+
+    // ===== 5. FB2 =====
+    const fb2 = '<FictionBook><body><section><title><p>第一章</p></title>'
+      + '<p>正文<emphasis>强调</emphasis>结束</p></section></body></FictionBook>';
+    const fLines = A.extractFb2Text(fb2);
+    rec(fLines[0] === '\u0002第一章', 'FB2 的 title 带分章标记', fLines[0]);
+    rec(fLines[1] === '正文强调结束', 'FB2 内联标签被剥离、文字保留', fLines[1]);
+
+    // ===== 6. 文件头嗅探 =====
+    rec(A.sniffDocKind(zipBytes) === 'zip', '嗅探：PK 头识别为 zip');
+    rec(A.sniffDocKind(rtfBytes) === 'rtf', '嗅探：{\\rtf 识别为 RTF');
+    rec(A.sniffDocKind(new TextEncoder().encode('%PDF-1.7\n...')) === 'pdf', '嗅探：%PDF 识别为 PDF');
+    rec(A.sniffDocKind(new Uint8Array(64)) === 'binary', '嗅探：全零字节识别为二进制');
+    rec(A.sniffDocKind(new TextEncoder().encode('第一章 纯文本')) === 'text', '嗅探：普通文字识别为纯文本');
+
+    // ===== 7. EPUB 完整链路（spine 顺序 + 元数据 + 封面）=====
+    const opf = '<?xml version="1.0"?><package version="2.0">'
+      + '<metadata><dc:title>测试之书</dc:title><dc:creator>某作者</dc:creator></metadata>'
+      + '<manifest>'
+      + '<item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>'
+      + '<item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml"/>'
+      + '<item id="cv" href="images/cover.png" media-type="image/png" properties="cover-image"/>'
+      + '</manifest>'
+      + '<spine><itemref idref="c2"/><itemref idref="c1"/></spine>'
+      + '<meta name="cover" content="cv"/></package>';
+    const PNG_1PX = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='), c => c.charCodeAt(0));
+    const epubBytes = buildStoredZip([
+      { name: 'mimetype', data: 'application/epub+zip' },
+      { name: 'META-INF/container.xml', data: '<container><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>' },
+      { name: 'OEBPS/content.opf', data: opf },
+      { name: 'OEBPS/ch1.xhtml', data: '<html><head><title>一</title></head><body><h1>第一章 起</h1><p>第一章的正文。</p></body></html>' },
+      { name: 'OEBPS/ch2.xhtml', data: '<html><body><h2>第二章 承</h2><p>第二章的正文。</p></body></html>' },
+      { name: 'OEBPS/images/cover.png', data: PNG_1PX },
+    ]);
+    const epub = await A.readEpubBytes(epubBytes, '兜底书名');
+    rec(epub.title === '测试之书', 'EPUB 书名取自 OPF 的 dc:title', epub.title);
+    rec(epub.author === '某作者', 'EPUB 作者取自 dc:creator', epub.author);
+    rec(epub.text.indexOf('第二章 承') < epub.text.indexOf('第一章 起'), '正文按 spine 顺序，而不是文件名顺序');
+    rec(epub.text.includes('\u0002第一章 起') && epub.text.includes('\u0002第二章 承'), 'EPUB 章节标题带分章标记');
+    rec(!!epub.cover && epub.cover.bytes.length === PNG_1PX.length && epub.cover.mime === 'image/png', 'EPUB 封面图被取出');
+    const parsedEpub = w.parseBook(epub.text, epub.title, 'novel');
+    rec(parsedEpub.chapters.length === 2, 'EPUB 正文能切成 2 章', parsedEpub.chapters.map(c => c.title).join(' / '));
+    rec(parsedEpub.chapters[0].title === '第二章 承', '章节顺序与 spine 一致', parsedEpub.chapters[0].title);
+
+    // ===== 8. readDocFile：扩展名与嗅探入口 =====
+    rec(A.stripDocExt('我的书.EPUB') === '我的书', '去扩展名大小写都能处理');
+    const noExt = new w.File([epubBytes], '没有扩展名的电子书', { type: '' });
+    const sniffed = await A.readDocFile(noExt, 'auto');
+    rec(sniffed.text.indexOf('第一章 起') >= 0 && sniffed.title === '测试之书',
+      '无扩展名文件按文件头识别成 EPUB，书名仍取书内元数据', sniffed.title);
+    let pdfErr = '';
+    try {
+      await A.readDocFile(new w.File([new TextEncoder().encode('%PDF-1.7 xx')], 'a.pdf', { type: 'application/pdf' }), 'auto');
+    } catch (e) { pdfErr = e.message || ''; }
+    rec(pdfErr.indexOf('PDF 暂不支持') >= 0, 'PDF 给出明确的暂不支持提示', pdfErr.slice(0, 24));
+    let binErr = '';
+    try {
+      await A.readDocFile(new w.File([new Uint8Array(200)], 'mystery.bin', { type: '' }), 'auto');
+    } catch (e) { binErr = e.message || ''; }
+    rec(binErr.indexOf('二进制') >= 0, '未知二进制文件提示改用粘贴导入', binErr.slice(0, 24));
+
+    // ===== 9. 走真实界面导入 EPUB：元数据自动预填、入库 =====
+    const st = w.__abf.state;
+    const beforeCount = st.books.length;
+    try {
+      const dt = new w.DataTransfer();
+      dt.items.add(new w.File([epubBytes], '界面导入.epub', { type: 'application/epub+zip' }));
+      const inp = doc.getElementById('fileInput');
+      inp.files = dt.files;
+      inp.dispatchEvent(new w.Event('change'));
+    } catch (e) { note('界面导入注入失败：' + e.message); }
+    const arrived = await until(() => st.books.some(b => b.title === '测试之书'), 12000);
+    rec(arrived, '通过文件选择器导入 EPUB 成功', st.books.length - beforeCount + ' 本');
+    const imported = st.books.find(b => b.title === '测试之书');
+    rec(!!imported && imported.author === '某作者', 'EPUB 作者自动填进书籍信息', imported && imported.author);
+    rec(!!imported && String(imported.cover || '').indexOf('data:image') === 0,
+      'EPUB 封面自动压缩并保存', imported && String(imported.cover || '').slice(0, 22));
+    rec(!!imported && Array.isArray(imported.counts) && imported.counts.length === 2,
+      '入库后按 EPUB 章节切成 2 章', imported && JSON.stringify(imported.counts));
+
+    // ===== 10. 界面文案与文件选择器 =====
+    const accept = String(q('#fileInput').getAttribute('accept'));
+    rec(/\.epub/.test(accept) && /\.rtf/.test(accept) && /\.fb2/.test(accept), '文件选择器接受新格式', accept.slice(0, 30) + '…');
+    rec(q('#importModal .modal-help').textContent.indexOf('EPUB') >= 0, '导入弹窗写明支持 EPUB');
+    rec(String(q('#encodingSel').getAttribute('title')).indexOf('HTML') >= 0, '编码说明覆盖 HTML');
+
+  } catch (e) {
+    rec(false, '测试中断：' + (e && e.message));
+  }
+  const failed = results.filter(r => !r.ok).length;
+  lines.push('');
+  lines.push('==== ' + (failed ? 'FAILED ' + failed + ' 项 / ' : 'ALL PASS / ') + results.length + ' 项 ====');
+  paint();
+  document.title = failed ? 'DONE FAIL' : 'DONE OK';
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>RUNNING</title>
+<style>body{font:13px/1.7 ui-monospace,Consolas,monospace;padding:16px;color:#1A1A1A}pre{white-space:pre-wrap;margin:0}</style>
+</head>
+<body>
+<pre id="out">RUNNING</pre>
+<div id="host" style="position:absolute;left:-20000px;top:0"></div>
+<script>
+const APP = encodeURI('../../有声书自由.html');
+const lines = [], results = [];
+let frame = null;
+
+function rec(ok, msg, extra) {
+  results.push({ ok: !!ok, msg: msg });
+  lines.push((ok ? 'PASS  ' : 'FAIL  ') + msg + (extra !== undefined ? '   [' + extra + ']' : ''));
+  paint();
+}
+function note(msg) { lines.push('····  ' + msg); paint(); }
+function paint() { document.getElementById('out').textContent = lines.join('\n'); }
+function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
+async function until(fn, ms) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < (ms || 10000)) {
+    try { if (fn()) return true; } catch (e) {}
+    await wait(60);
+  }
+  return false;
+}
+async function mount() {
+  if (frame) { try { frame.remove(); } catch (e) {} frame = null; await wait(150); }
+  return new Promise(resolve => {
+    const f = document.createElement('iframe');
+    f.width = '1280'; f.height = '900'; f.style.border = '0';
+    f.onload = () => resolve(f);
+    f.src = APP;
+    document.getElementById('host').appendChild(f);
+    frame = f;
+  });
+}
+function W() { return frame && frame.contentWindow; }
+async function ready() {
+  // 就绪 = 初始化完成（renderShelf 已跑过），不要求书架非空：内置演示书撤下后干净启动即空书架
+  return until(() => {
+    const w = W();
+    if (!(w && w.__abf && w.__abf.state && Array.isArray(w.__abf.state.books))) return false;
+    const shelf = w.document.getElementById('shelf');
+    return !!shelf && shelf.children.length > 0;
+  }, 12000);
+}
+
+// —— 直接读写同源 localStorage / IndexedDB，用来断言落盘位置 ——
+function idbOpen() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open('abf-db', 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains('books')) db.createObjectStore('books', { keyPath: 'id' });
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+async function idbGetAll() {
+  const db = await idbOpen();
+  return new Promise(resolve => {
+    const req = db.transaction('books', 'readonly').objectStore('books').getAll();
+    req.onsuccess = () => resolve(req.result || []);
+    req.onerror = () => resolve([]);
+  });
+}
+async function idbClear() {
+  const db = await idbOpen();
+  return new Promise(resolve => {
+    const tx = db.transaction('books', 'readwrite');
+    tx.objectStore('books').clear();
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => resolve();
+  });
+}
+function lsJSON(k) {
+  try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; }
+}
+
+(async function run() {
+  try {
+    // 每次从干净状态开始
+    try { localStorage.clear(); } catch (e) {}
+    await idbClear();
+
+    // ===== 1. 首次启动 =====
+    await mount();
+    const okReady = await ready();
+    rec(okReady, '应用启动完成（空书架也算就绪）');
+    if (!okReady) throw new Error('应用没有初始化完成');
+    let w = W();
+    let st = w.__abf.state;
+    // 内置演示书已撤下：干净启动应当是空书架、不自动载入，并给出空状态
+    rec(st.books.length === 0 && !st.currentBook, '干净启动：书架为空且不自动载入', st.books.length + ' 本');
+    rec(!!w.document.querySelector('#shelf .shelf-empty'), '空书架给出空状态提示');
+    rec(w.__abf.shelfMode() === 'idb', '存储模式 = IndexedDB', w.__abf.shelfMode());
+
+    // ===== 2. 导入一本书 =====
+    const title = '自测书' + Date.now();
+    const text = '第一章 起\n\n' + '第一句测试。第二句测试。'.repeat(40) +
+                 '\n\n第二章 承\n\n' + '第三句测试。'.repeat(30);
+    w.addBook(text, title, 'novel');
+    const found = await until(() => {
+      const b = w.__abf.state.books.find(x => x.title === title);
+      const lite = lsJSON('abf_shelf_lite');
+      return !!b && Array.isArray(lite) && lite.some(x => x.id === b.id);
+    }, 6000);
+    rec(found, '导入后进入书架并落盘');
+    const b = w.__abf.state.books.find(x => x.title === title);
+    if (!b) throw new Error('导入失败，后续断言跳过');
+    rec(Array.isArray(b.counts) && b.counts.length === 2, '导入即预存每章句数', JSON.stringify(b.counts));
+    rec(b.chars > 0, '导入即预存字数', b.chars);
+
+    // ===== 3. localStorage 只有轻书架 =====
+    const lite = lsJSON('abf_shelf_lite');
+    rec(Array.isArray(lite) && lite.length > 0, 'localStorage 里有轻书架');
+    rec(lite.every(x => !Object.prototype.hasOwnProperty.call(x, 'text')), '轻书架里不含正文');
+    rec(localStorage.getItem('abf_shelf') === null, '老 key abf_shelf 已被清理');
+
+    // ===== 4. 正文在 IndexedDB =====
+    const rows = await idbGetAll();
+    const row = rows.find(r => r.id === b.id);
+    rec(!!row && row.text === text, '正文在 IndexedDB 且完整', row ? row.text.length + ' 字符' : '缺失');
+
+    // ===== 5. 进度 + 重新加载 =====
+    w.gotoSentence(1, 3, false);
+    w.saveProgress();
+    await until(() => !!lsJSON('abf_progress_' + b.id), 3000);
+    await mount();
+    await ready();
+    const w2 = W(), st2 = w2.__abf.state;
+    const b2 = st2.books.find(x => x.id === b.id);
+    rec(!!b2 && b2.text === text, '刷新后正文仍可读');
+    rec(!!b2 && Array.isArray(b2.counts) && b2.counts[0] === b.counts[0], '刷新后每章句数来自存档',
+      b2 && JSON.stringify(b2.counts));
+    const prog = lsJSON('abf_progress_' + b.id);
+    rec(!!prog && prog.chapter === 1 && prog.sentence === 3, '刷新后进度保持', JSON.stringify(prog));
+    rec(!!b2 && w2.bookProgress(b2) > 0, '书卡进度计算正常', b2 && w2.bookProgress(b2));
+
+    // ===== 6. 渲染书架不再重解析全文 =====
+    let calls = 0;
+    const orig = w2.parseBook;
+    w2.parseBook = function () { calls++; return orig.apply(w2, arguments); };
+    w2.renderHomeGrid(); w2.renderHomeGrid();
+    rec(calls === 0, '渲染书架不调用 parseBook', '调用 ' + calls + ' 次');
+    w2.parseBook = orig;
+
+    // 打开书：第一次解析一次，之后命中缓存
+    // 内置演示书撤下后，启动会自动载入书架最后一本书（可能正好是这本），缓存已提前命中。
+    // 先清掉这本书的缓存，让断言与「启动载入哪一本」解耦，只检验解析一次 + 缓存复用。
+    w2.__abf.bookCache.delete(b.id);
+    calls = 0;
+    w2.parseBook = function () { calls++; return orig.apply(w2, arguments); };
+    w2.loadBook(b.id);
+    const firstOpen = calls;
+    calls = 0;
+    w2.loadBook(b.id);
+    const secondOpen = calls;
+    rec(firstOpen === 1 && secondOpen === 0, '同一本书只解析一次，再打开走缓存',
+      '首次 ' + firstOpen + ' 次 / 再次 ' + secondOpen + ' 次');
+    w2.parseBook = orig;
+
+    // ===== 7. 老版本数据迁移 =====
+    await idbClear();
+    localStorage.removeItem('abf_shelf_lite');
+    const legacyBook = {
+      id: 'b_legacy_test', title: '老书', text: '第一章 旧\n\n旧句子一。旧句子二。',
+      kind: 'novel', repeat: 3, cover: '', author: '', lastOpened: 0
+    };
+    localStorage.setItem('abf_shelf', JSON.stringify([legacyBook]));
+    await mount();
+    await ready();
+    const w3 = W(), st3 = w3.__abf.state;
+    const lb = st3.books.find(x => x.id === 'b_legacy_test');
+    rec(!!lb && lb.text.indexOf('旧句子一') >= 0, '老书架迁移后书还在');
+    rec(localStorage.getItem('abf_shelf') === null, '迁移成功后老 key 清理');
+    const lite3 = lsJSON('abf_shelf_lite');
+    rec(Array.isArray(lite3) && lite3.some(x => x.id === 'b_legacy_test'), '迁移后写入轻书架');
+    rec(Array.isArray(lite3) && lite3.every(x => !('text' in x)), '迁移后轻书架仍无正文');
+    const rows3 = await idbGetAll();
+    rec(rows3.some(r => r.id === 'b_legacy_test' && r.text.indexOf('旧句子一') >= 0), '迁移后正文进 IDB');
+
+    // ===== 8. 走真实删除流程，IDB 与进度一起清理 =====
+    w3.confirm = () => true;
+    w3.toggleSelectMode(true);
+    const cb = w3.document.querySelector('.book-check[data-id="b_legacy_test"]');
+    rec(!!cb, '删除模式下能勾选到这本书');
+    if (cb) cb.checked = true;
+    w3.deleteSelectedBooks();
+    const gone = await until(() => !w3.__abf.state.books.some(x => x.id === 'b_legacy_test'), 4000);
+    rec(gone, '删除后书架里没有了');
+    await wait(400);
+    const rows4 = await idbGetAll();
+    rec(!rows4.some(r => r.id === 'b_legacy_test'), '删除后正文从 IDB 移除');
+    rec(localStorage.getItem('abf_progress_b_legacy_test') === null, '删除后进度记录清理');
+
+    // ===== 9. 老书迁移后每章句数已补齐并落盘 =====
+    const liteAfter = lsJSON('abf_shelf_lite');
+    rec(Array.isArray(liteAfter) && liteAfter.length === 0, '删除后轻书架同步为空', JSON.stringify(liteAfter));
+
+    // ===== 10. 进度包往返 =====
+    const packTitle = '打包书' + Date.now();
+    const packText = '第一章 包\n\n打包句子一。打包句子二。\n\n第二章 包二\n\n打包句子三。';
+    w3.addBook(packText, packTitle, 'novel');
+    await wait(500);
+    const pack = w3.buildBackup();
+    rec(pack && pack.version === 2 && pack.books.some(x => x.title === packTitle && x.text === packText),
+      '进度包带整架书正文');
+    localStorage.clear();
+    await idbClear();
+    await mount();
+    await ready();
+    const w5 = W();
+    const importRes = w5.applyBackup(JSON.parse(JSON.stringify(pack)));
+    rec(importRes && importRes.ok, '进度包可导入', importRes && importRes.message);
+    const pb = w5.__abf.state.books.find(x => x.title === packTitle);
+    rec(!!pb && pb.text === packText, '导入后正文恢复');
+    await wait(500);
+    const rows5 = await idbGetAll();
+    rec(!!pb && rows5.some(r => r.id === pb.id && r.text === packText), '导入后正文写入 IDB');
+
+    // ===== 11. 退路模式：IDB 不可用时回到 localStorage 存全文 =====
+    w5.eval("shelfMode = 'ls'");
+    w5.addBook('第一章 退\n\n退路句子一。退路句子二。', '退路书', 'novel');
+    await wait(400);
+    const legacyShelf = lsJSON('abf_shelf');
+    rec(Array.isArray(legacyShelf) && legacyShelf.some(x => x.title === '退路书' && x.text.indexOf('退路句子一') >= 0),
+      '退路模式把正文写回 localStorage');
+    const liteFallback = lsJSON('abf_shelf_lite');
+    rec(!!liteFallback && !liteFallback.some(x => x.title === '退路书'), '退路模式不污染轻书架');
+
+  } catch (e) {
+    rec(false, '测试中断：' + (e && e.message));
+  }
+  const failed = results.filter(r => !r.ok).length;
+  lines.push('');
+  lines.push('==== ' + (failed ? 'FAILED ' + failed + ' 项 / ' : 'ALL PASS / ') + results.length + ' 项 ====');
+  paint();
+  document.title = failed ? 'DONE FAIL' : 'DONE OK';
+})();
+</script>
+</body>
+</html>

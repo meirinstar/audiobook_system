@@ -1,0 +1,667 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>RUNNING</title>
+<style>body{font:13px/1.7 ui-monospace,Consolas,monospace;padding:16px;color:#1A1A1A}pre{white-space:pre-wrap;margin:0}</style>
+</head>
+<body>
+<pre id="out">RUNNING</pre>
+<div id="host" style="position:absolute;left:-20000px;top:0"></div>
+<script>
+// 阶段 4 功能回归：书签增删、搜索前后跳转与跨书、导入健壮性、书籍管理与撤销删除
+const APP = encodeURI('../../有声书自由.html');
+const lines = [], results = [];
+let frame = null;
+
+function rec(ok, msg, extra) {
+  results.push({ ok: !!ok, msg: msg });
+  lines.push((ok ? 'PASS  ' : 'FAIL  ') + msg + (extra !== undefined ? '   [' + extra + ']' : ''));
+  paint();
+}
+function note(msg) { lines.push('····  ' + msg); paint(); }
+function paint() { document.getElementById('out').textContent = lines.join('\n'); }
+function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
+async function until(fn, ms) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < (ms || 10000)) {
+    try { if (fn()) return true; } catch (e) {}
+    await wait(60);
+  }
+  return false;
+}
+async function mount() {
+  if (frame) { try { frame.remove(); } catch (e) {} frame = null; await wait(150); }
+  return new Promise(resolve => {
+    const f = document.createElement('iframe');
+    f.width = '1280'; f.height = '900'; f.style.border = '0';
+    f.onload = () => resolve(f);
+    f.src = APP;
+    document.getElementById('host').appendChild(f);
+    frame = f;
+  });
+}
+function W() { return frame && frame.contentWindow; }
+async function ready() {
+  // 就绪 = 应用初始化完成（renderShelf 已跑过），不要求书架非空：
+  // 内置演示书撤下后，干净启动本来就是空书架，空书架也有空状态节点。
+  return until(() => {
+    const w = W();
+    if (!(w && w.__abf && w.__abf.state && Array.isArray(w.__abf.state.books))) return false;
+    const shelf = w.document.getElementById('shelf');
+    return !!shelf && shelf.children.length > 0;
+  }, 12000);
+}
+function idbOpen() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open('abf-db', 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains('books')) db.createObjectStore('books', { keyPath: 'id' });
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+async function idbGetAll() {
+  const db = await idbOpen();
+  return new Promise(resolve => {
+    const req = db.transaction('books', 'readonly').objectStore('books').getAll();
+    req.onsuccess = () => resolve(req.result || []);
+    req.onerror = () => resolve([]);
+  });
+}
+async function idbClear() {
+  const db = await idbOpen();
+  return new Promise(resolve => {
+    const tx = db.transaction('books', 'readwrite');
+    tx.objectStore('books').clear();
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => resolve();
+  });
+}
+function lsJSON(k) {
+  try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; }
+}
+
+(async function run() {
+  try {
+    try { localStorage.clear(); } catch (e) {}
+    await idbClear();
+
+    await mount();
+    const okReady = await ready();
+    rec(okReady, '应用启动完成（空书架也算就绪）');
+    if (!okReady) throw new Error('应用没有初始化完成');
+    const w = W();
+    const doc = w.document;
+    const st = w.__abf.state;
+    const q = sel => doc.querySelector(sel);
+    const qa = sel => [...doc.querySelectorAll(sel)];
+
+    // ===== 准备两本书 =====
+    const b1Title = '功能书甲' + Date.now();
+    const b1Text = '第一章 起\n\n第一行关键词甲。第二行普通。第三行关键词甲。\n\n第二章 承\n\n第四行关键词甲。第五行普通。';
+    const b2Title = '功能书乙' + Date.now();
+    const b2Text = '第一章 另一本\n\n这里藏着关键词乙，只在第二本书里出现。';
+    w.addBook(b1Text, b1Title, 'novel');
+    await wait(300);
+    w.addBook(b2Text, b2Title, 'novel');
+    await wait(600);
+    const b1 = st.books.find(x => x.title === b1Title);
+    const b2 = st.books.find(x => x.title === b2Title);
+    rec(!!b1 && !!b2, '两本测试书导入成功');
+    if (!b1 || !b2) throw new Error('准备数据失败');
+    rec(JSON.stringify(b1.counts) === '[3,2]', '分章句数符合预期', JSON.stringify(b1.counts));
+    rec(b1.addedAt > 0, '导入时间已记录', b1.addedAt);
+
+    // ===== 1. 书签可删 =====
+    w.loadBook(b1.id);
+    await wait(200);
+    w.gotoSentence(0, 0, false); w.addBookmark();
+    w.gotoSentence(0, 2, false); w.addBookmark();
+    w.addBookmark();                       // 同一句重复添加，不该变两条
+    let bms = w.__abf.LS.get('abf_bookmarks_' + b1.id, []);
+    rec(Array.isArray(bms) && bms.length === 2, '加书签两处 → 2 条（同一句去重）', bms.length);
+    rec(qa('#bookmarks .bm-item').length === 2, '书签列表渲染 2 条');
+    rec(qa('#bookmarks .bm-del').length === 2, '每条书签都有删除按钮');
+    rec(!!q('#bookmarks .bm-bar'), '书签顶部有「清空」工具条');
+    qa('#bookmarks .bm-del')[0].click();
+    bms = w.__abf.LS.get('abf_bookmarks_' + b1.id, []);
+    rec(bms.length === 1, '点 ✕ 删掉一条', bms.length);
+    rec(qa('#bookmarks .bm-item').length === 1, '删除后列表同步 1 条');
+    w.confirm = () => true;
+    w.clearBookmarks();
+    rec(w.__abf.LS.get('abf_bookmarks_' + b1.id, []).length === 0, '清空书签生效');
+    rec(q('#bookmarks').textContent.indexOf('点击底部') >= 0, '清空后回到空态提示');
+
+    // ===== 2. 搜索：全部命中 + 上一处 / 下一处 =====
+    const r = w.searchBook('关键词甲');
+    rec(r.total === 3, '搜索拿到全部 3 处命中（不再只截 100）', r.total);
+    w.renderSearchResults('关键词甲');
+    rec(w.__abf.searchState.hits.length === 3, '搜索状态里保留 3 处');
+    rec(q('#searchCount').textContent === '共 3 处', '计数显示「共 3 处」', q('#searchCount').textContent);
+    w.jumpSearch(2);
+    rec(w.__abf.searchState.idx === 2, '跳到第 3 处');
+    rec(st.curChapter === 1 && st.curSentence === 0, '跳转定位到第二章第 1 句', st.curChapter + '/' + st.curSentence);
+    rec(q('#searchCount').textContent === '3 / 3', '计数变成「3 / 3」', q('#searchCount').textContent);
+    rec(!!q('.search-result.current'), '当前命中项高亮');
+    w.searchNext();
+    rec(w.__abf.searchState.idx === 0, '最后一处再「下一处」循环回第一处');
+    w.searchPrev();
+    rec(w.__abf.searchState.idx === 2, '第一处「上一处」循环到最后一处');
+
+    // ===== 3. 跨书搜索 =====
+    q('#searchAllBooks').checked = true;
+    w.renderSearchResults('关键词乙');
+    const crossOk = await until(() => w.__abf.searchState.hits.some(h => h.bookId === b2.id), 6000);
+    rec(crossOk, '跨书搜索能命中第二本书的正文',
+      w.__abf.searchState.hits.map(h => h.bookName).join(' / '));
+    const idxOther = w.__abf.searchState.hits.findIndex(h => h.bookId === b2.id);
+    w.jumpSearch(idxOther);
+    rec(st.currentBook && st.currentBook.id === b2.id, '点其它书的结果会先切书再定位',
+      st.currentBook && st.currentBook.title);
+    q('#searchAllBooks').checked = false;
+
+    // ===== 4. 导入健壮性：docx 表格 =====
+    const docxXml = '<w:document><w:body>'
+      + '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>第一章 表格</w:t></w:r></w:p>'
+      + '<w:p><w:r><w:t>表格前的正文</w:t></w:r></w:p>'
+      + '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>列A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>列B</w:t></w:r></w:p></w:tc></w:tr>'
+      + '<w:tr><w:tc><w:p><w:r><w:t>甲</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>乙</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
+      + '<w:p><w:r><w:t>表格后的正文</w:t></w:r></w:p>'
+      + '</w:body></w:document>';
+    const docxLines = w.extractDocxText(docxXml).split('\n');
+    rec(docxLines.length === 5, 'docx 表格按行输出，段落不丢', docxLines.length + ' 行');
+    rec(docxLines.some(l => l === '列A ｜ 列B') && docxLines.some(l => l === '甲 ｜ 乙'),
+      'docx 表格单元格用「｜」拼接', docxLines.join(' / '));
+    rec(docxLines.filter(l => l.indexOf('列A') >= 0).length === 1, '表格里的段落不会被额外重复输出');
+    rec(docxLines[0].charAt(0) === '\u0002', '标注为标题的段落仍带分章标记');
+
+    // ===== 5. 导入健壮性：xlsx 多工作表 =====
+    const parts = {
+      'xl/workbook.xml': '<workbook><sheets><sheet name="单词表" sheetId="1" r:id="rId1"/><sheet name="第二表" sheetId="2" r:id="rId2"/></sheets></workbook>',
+      'xl/_rels/workbook.xml.rels': '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Target="/xl/worksheets/sheet2.xml"/></Relationships>',
+      'xl/sharedStrings.xml': '<sst><si><t>单词</t></si><si><t>释义</t></si><si><t>apple</t></si><si><t>苹果</t></si></sst>',
+      'xl/worksheets/sheet1.xml': '<worksheet><sheetData>'
+        + '<row><c t="s"><v>0</v></c><c t="s"><v>1</v></c></row>'
+        + '<row><c t="s"><v>2</v></c><c t="s"><v>3</v></c></row>'
+        + '</sheetData></worksheet>',
+      'xl/worksheets/sheet2.xml': '<worksheet><sheetData><row><c t="inlineStr"><is><t>第二表内容</t></is></c></row></sheetData></worksheet>'
+    };
+    const sheets = w.xlsxSheets(parts);
+    rec(sheets.length === 2, '读到 2 个工作表');
+    rec(sheets[0].name === '单词表' && sheets[1].name === '第二表', '工作表名取自 workbook.xml',
+      sheets.map(s => s.name).join(' / '));
+    rec(sheets[0].text.indexOf('apple') >= 0 && sheets[0].text.indexOf('苹果') >= 0, '工作表正文解析正确');
+    w.openSheetPicker(sheets, '多表书');
+    rec(!q('#sheetModal').classList.contains('hidden'), '多表时弹出选择框');
+    rec(qa('#sheetList button').length === 2, '选择框里有 2 个表');
+    qa('#sheetList button')[0].click();
+    await wait(400);
+    rec(st.books.some(x => x.title === '多表书 · 单词表'), '选中第一个表 → 按表名导入一本',
+      st.books.map(x => x.title).join(' | '));
+    w.openSheetPicker(sheets, '多表书');
+    q('#btnSheetMerge').click();
+    await wait(400);
+    const merged = st.books.find(x => x.title === '多表书（全部工作表）');
+    rec(!!merged && merged.text.indexOf('第二表内容') >= 0, '「全部合并导入」把两个表拼成一本');
+
+    // ===== 6. 导入健壮性：大小上限 / 重名 =====
+    let threw = '';
+    try { w.checkImportSize({ size: 21 * 1024 * 1024 }); } catch (e) { threw = e.message || 'throw'; }
+    rec(!!threw && threw.indexOf('20MB') >= 0, '超过 20MB 会给出明确提示', threw.slice(0, 30));
+    let smallOk = true;
+    try { w.checkImportSize({ size: 1024 }); } catch (e) { smallOk = false; }
+    rec(smallOk, '正常大小文件不拦截');
+    rec(!!w.findExistingBook('多表书 · 单词表', sheets[0].text), '能识别同名同字数的重复导入');
+    const uniq = w.uniqueTitle('多表书 · 单词表');
+    rec(uniq !== '多表书 · 单词表' && st.books.every(x => x.title !== uniq), '另存时生成不重名的标题', uniq);
+    const beforeCount = st.books.length;
+    w.confirm = () => false;                       // 模拟用户在「覆盖 / 另存」里选了另存
+    const savedTitle = w.importText(sheets[0].text, '多表书 · 单词表');
+    await wait(400);
+    rec(st.books.length === beforeCount + 1 && savedTitle !== '多表书 · 单词表',
+      '重名导入选择「另存」时新增一本，不覆盖原书', savedTitle);
+
+    // ===== 7. 书籍管理：编辑 =====
+    w.renderHomeGrid();
+    const b1Card = q('.book-card[data-id="' + b1.id + '"]');
+    rec(!!b1Card, '书架上有测试书的卡片');
+    rec(!!b1Card.querySelector('.book-edit'), '书卡带「⋯」编辑入口');
+    rec(b1Card.textContent.indexOf('字') >= 0, '书卡显示字数', b1Card.querySelector('.book-author').textContent);
+    b1Card.querySelector('.book-edit').click();
+    rec(!q('#editModal').classList.contains('hidden'), '点编辑打开弹窗');
+    rec(q('#editTitle').value === b1Title, '弹窗预填书名');
+    q('#editTitle').value = '改过名的书';
+    q('#editAuthor').value = '测试作者';
+    qa('#editKind button').forEach(x => x.classList.toggle('active', x.dataset.kind === 'bedtime'));
+    w.saveEditBook();
+    const b1After = st.books.find(x => x.id === b1.id);
+    rec(!!b1After && b1After.title === '改过名的书' && b1After.author === '测试作者',
+      '改名与作者保存生效', b1After && b1After.title);
+    rec(!!b1After && b1After.kind === 'bedtime', '分类也能改', b1After && b1After.kind);
+    rec(st.books.findIndex(x => x.id === b1.id) >= 0, '改名不改 id，进度与书签不会丢');
+    await wait(300);
+    const liteAfterEdit = lsJSON('abf_shelf_lite');
+    rec(!!liteAfterEdit && liteAfterEdit.some(x => x.id === b1.id && x.title === '改过名的书'),
+      '新书名同步到轻书架');
+    rec(!!lsJSON('abf_progress_' + b1.id), '原进度记录仍在');
+
+    // 读完标记
+    w.__abf.LS.set('abf_progress_' + b1.id, { chapter: b1.counts.length - 1, sentence: b1.counts[b1.counts.length - 1] - 1 });
+    w.renderHomeGrid();
+    const cardDone = q('.book-card[data-id="' + b1.id + '"]');
+    rec(!!cardDone && !!cardDone.querySelector('.cover-done'), '读到最后一章最后一句 → 卡片打「已读完」标');
+
+    // ===== 8. 删除 + 撤销 =====
+    w.loadBook(b1.id);
+    await wait(200);
+    w.toggleSelectMode(true);
+    const cb = q('.book-check[data-id="' + b1.id + '"]');
+    cb.checked = true;
+    w.updateDeleteBtn();
+    rec(q('#btnDeleteSelected').textContent.indexOf('(1)') >= 0, '选中计数正确');
+    w.confirm = () => true;
+    w.deleteSelectedBooks();
+    await wait(300);
+    rec(!st.books.some(x => x.id === b1.id), '删除后书架里没有了');
+    rec(!q('#undoTip').classList.contains('hidden'), '删除后出现「撤销」提示');
+    let rows = await idbGetAll();
+    rec(!rows.some(x => x.id === b1.id), '删除后正文从 IndexedDB 移除');
+    q('#btnUndoDelete').click();
+    const back = await until(() => st.books.some(x => x.id === b1.id), 6000);
+    rec(back, '点「撤销」书回到书架');
+    const b1Back = st.books.find(x => x.id === b1.id);
+    rec(!!b1Back && b1Back.title === '改过名的书', '撤销后书名等改动仍在', b1Back && b1Back.title);
+    await wait(700);
+    rows = await idbGetAll();
+    rec(rows.some(x => x.id === b1.id && x.text === b1Text), '撤销后正文写回 IndexedDB');
+    const liteBack = lsJSON('abf_shelf_lite');
+    rec(!!liteBack && liteBack.some(x => x.id === b1.id), '撤销后轻书架也有这本');
+
+    // ===== 9. 阅读显示：默认居中 + 当前句放大，三态对齐与三档行距 =====
+    // 老存档只有布尔 alignLeft：false 就是当年的默认居中，不能迁移成左对齐
+    rec(w.__abf.normalizeAlign(undefined, false) === 'center',
+      '老存档 alignLeft:false 仍按居中', w.__abf.normalizeAlign(undefined, false));
+    rec(w.__abf.normalizeAlign(undefined, true) === 'left',
+      '老存档 alignLeft:true 还原为左对齐', w.__abf.normalizeAlign(undefined, true));
+    rec(w.__abf.normalizeAlign('justify', false) === 'justify', '合法对齐值原样保留');
+    rec(w.__abf.normalizeAlign('bogus', false) === 'center', '非法对齐值回落默认居中');
+
+    w.loadBook(b1.id);
+    await wait(500);
+    const cssVar = n => w.getComputedStyle(doc.documentElement).getPropertyValue(n).trim();
+    rec(st.textAlign === 'center' && cssVar('--read-align') === 'center', '默认正文居中', cssVar('--read-align'));
+
+    const sentAnchors = qa('.sentence');
+    rec(sentAnchors.length > 0, '正文渲染出句子', sentAnchors.length);
+    const activeS = q('.sentence.active');
+    rec(!!activeS, '有当前句');
+    const plainS = sentAnchors.find(el => !el.classList.contains('active'));
+    // font-size 带 .25s 过渡：固定 sleep 可能量到起始帧（20px/20px），轮询等它到位
+    let aCs = w.getComputedStyle(activeS), pCs = w.getComputedStyle(plainS);
+    for (let i = 0; i < 20 && !(parseFloat(aCs.fontSize) > parseFloat(pCs.fontSize) * 1.2); i++) {
+      await wait(100);
+      aCs = w.getComputedStyle(activeS); pCs = w.getComputedStyle(plainS);
+    }
+    rec(parseFloat(aCs.fontSize) > parseFloat(pCs.fontSize) * 1.2, '当前句放大 1.4 倍',
+      aCs.fontSize + ' / ' + pCs.fontSize);
+    rec(parseFloat(aCs.marginTop) > 0, '句子之间保留间距', aCs.marginTop);
+    rec(aCs.color !== pCs.color, '当前句用强调色区分', aCs.color);
+
+    // 对齐三态
+    rec(q('#alignSeg button[data-align="center"]').classList.contains('active'), '居中按钮默认高亮');
+    w.__abf.setAlign('left');
+    await wait(120);
+    rec(cssVar('--read-align') === 'left' && st.textAlign === 'left', '可切到左对齐');
+    rec(lsJSON('abf_settings').textAlign === 'left', '对齐写进设置存档');
+    w.__abf.setAlign('justify');
+    await wait(120);
+    rec(cssVar('--read-align') === 'justify' && w.getComputedStyle(q('.sentence')).textAlign === 'justify',
+      '可切到两端对齐', w.getComputedStyle(q('.sentence')).textAlign);
+    w.__abf.setAlign('center');
+    await wait(120);
+    rec(cssVar('--read-align') === 'center', '可切回居中');
+
+    // 行距三档
+    const beforeLh = w.getComputedStyle(q('.sentence')).lineHeight;
+    w.__abf.setLeading('2');
+    await wait(120);
+    rec(cssVar('--read-leading') === '2', '行距可切到宽松', cssVar('--read-leading'));
+    rec(w.getComputedStyle(q('.sentence')).lineHeight !== beforeLh, '宽松行距真的作用到正文');
+    rec(q('#leadingSeg button[data-leading="2"]').classList.contains('active'), '宽松按钮高亮');
+    w.__abf.setLeading('1.9');
+    await wait(120);
+    rec(cssVar('--read-leading') === '1.9', '行距切回标准');
+    rec(w.__abf.normalizeLeading(1.5) === 1.8 && w.__abf.normalizeLeading(2.3) === 2.0,
+      '老档行距 1.5 / 2.3 收敛到 1.8 / 2.0');
+
+    // 字号
+    const sizeBefore = cssVar('--read-size');
+    w.__abf.changeFont(1);
+    await wait(120);
+    rec(cssVar('--read-size') !== sizeBefore, '字号可调', sizeBefore + ' → ' + cssVar('--read-size'));
+    rec(q('#fontNow').textContent === cssVar('--read-size'), '字号数值跟着更新', q('#fontNow').textContent);
+    w.__abf.changeFont(-1);
+    await wait(120);
+    rec(cssVar('--read-size') === sizeBefore, '字号可调回去');
+
+    // 版面：书名行可见、侧栏深色、章标题明显大于正文
+    rec(w.getComputedStyle(q('#bookTitle')).display !== 'none', '正文里的书名行恢复显示');
+    rec((q('#readerTopTitle').textContent || '').trim().length > 0, '顶栏书名仍在');
+    const sideBg = w.getComputedStyle(q('.sidebar')).backgroundColor;
+    rec(sideBg === 'rgb(26, 26, 26)', '阅读页侧栏恢复深色', sideBg.replace(/rgb\(|\)/g, ''));
+    const headSize = parseFloat(w.getComputedStyle(q('.chapter-heading')).fontSize);
+    rec(headSize > parseFloat(pCs.fontSize) * 1.4, '章标题明显大于正文', headSize + 'px');
+
+    // ===== 10. 深色外观：只切一个类，配色全交给 CSS 变量 =====
+    w.switchView('home');
+    await wait(200);
+    rec(!doc.body.classList.contains('dark'), '默认是浅色外观');
+    const bgLight = w.getComputedStyle(doc.body).backgroundColor;
+    q('#btnMore').click();
+    await wait(250);
+    rec(!!q('#appearanceSeg'), '设置里有外观切换');
+    q('#appearanceSeg button[data-dark="1"]').click();
+    await wait(250);
+    rec(doc.body.classList.contains('dark'), '可切到深色外观');
+    rec(q('#appearanceSeg button[data-dark="1"]').classList.contains('active'), '深色按钮高亮');
+    rec(lsJSON('abf_dark') === '1', '深色选择写进存档');
+    const bgDark = w.getComputedStyle(doc.body).backgroundColor;
+    rec(bgDark !== bgLight, '页面底色真的变了', bgLight + ' → ' + bgDark);
+    const rgbOf = s => (String(s).match(/\d+/g) || []).map(Number);
+    const [dr, dg, db] = rgbOf(bgDark);
+    rec(dr < 90 && dg < 90 && db < 90, '深色底确实是深的', bgDark);
+    const [ir, ig, ib] = rgbOf(w.getComputedStyle(doc.body).color);
+    rec(ir > 170 && ig > 170 && ib > 170, '深色下正文色是浅的', w.getComputedStyle(doc.body).color);
+    // 卡片、搜索框不能还是纯白
+    const cardBg = w.getComputedStyle(q('.more-card')).backgroundColor;
+    rec(!/rgb\(255,\s*255,\s*255\)/.test(cardBg), '深色下卡片不再纯白', cardBg);
+    const searchBg = w.getComputedStyle(q('#homeSearch')).backgroundColor;
+    rec(!/rgb\(255,\s*255,\s*255\)/.test(searchBg), '深色下搜索框不再纯白', searchBg);
+    // 强调色浅底是带 alpha 的，叠在深底上应当自动变暗
+    const soft = w.getComputedStyle(doc.documentElement).getPropertyValue('--brand-soft').trim();
+    rec(/^#[0-9a-fA-F]{8}$/.test(soft), '强调色浅底保持半透明（深色下自动变暗）', soft);
+
+    // 切回浅色
+    q('#appearanceSeg button[data-dark="0"]').click();
+    await wait(250);
+    rec(!doc.body.classList.contains('dark'), '可切回浅色外观');
+    rec(lsJSON('abf_dark') === '0', '浅色选择也写进存档');
+    rec(w.getComputedStyle(doc.body).backgroundColor === bgLight, '底色还原', w.getComputedStyle(doc.body).backgroundColor);
+    q('#moreModal').classList.add('hidden');
+
+    // ===== 11. 统计页空状态 / 阅读宽度预设 / 切页过渡 =====
+    const pad2 = n => String(n).padStart(2, '0');
+    const dk = d => d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+    const savedStats = JSON.parse(JSON.stringify(st.stats));
+
+    // 11a 空状态：一次都没听过时不该摆四张 0 卡和七根空柱子
+    st.stats = { totalMs: 0, days: {}, sessions: {} };
+    w.switchView('stats');
+    await wait(250);
+    rec(!!q('#viewStats.active'), '切到统计页');
+    rec(!!q('.stats-empty'), '没有记录时显示空状态');
+    rec(!q('.stat-card'), '没有记录时不渲染四张 0 卡');
+    rec(!q('.chart'), '没有记录时不画空柱状图');
+    // 空状态要铺满可见高度，否则下面还是半屏白（这一档就是为了解决它）
+    const emptyRect = q('.stats-empty').getBoundingClientRect();
+    const scrollRect = q('#viewStats .page-scroll').getBoundingClientRect();
+    rec(scrollRect.bottom - emptyRect.bottom < 110, '空状态铺满页面高度，下方不留半屏空白',
+      Math.round(scrollRect.bottom - emptyRect.bottom) + 'px');
+    const goShelf = q('#statsGoShelf');
+    rec(!!goShelf, '空状态给了去书架的入口');
+    goShelf.click();
+    await wait(300);
+    rec(!!q('#viewHome.active'), '点空状态按钮回到书架');
+
+    // 11b 有记录但近 7 天全空：一排空柱子像坏了，要补一句上次是哪天
+    const oldDay = (() => { const d = new Date(); d.setDate(d.getDate() - 20); return dk(d); })();
+    st.stats = { totalMs: 1800000, days: {}, sessions: {} };
+    st.stats.days[oldDay] = 1800000;
+    st.stats.sessions['s-old'] = 1;
+    w.renderStats();
+    await wait(150);
+    rec(!q('.stats-empty'), '有记录后不再显示空状态');
+    rec(qa('.stat-card').length === 4, '有记录时四张统计卡都在', qa('.stat-card').length);
+    rec(!!q('.chart'), '有记录时柱状图恢复');
+    const hint = q('.stats-hint');
+    rec(!!hint, '近 7 天无记录时给出提示');
+    rec(hint && hint.textContent.indexOf(oldDay.slice(5).replace('-', '/')) >= 0, '提示里写明上次收听日期');
+
+    // 11c 阅读宽度：三档只认 620 / 720 / 880
+    rec(st.readWidth === 720, '栏宽默认 720px', st.readWidth);
+    w.loadBook(b1.id);
+    w.switchView('reader');
+    await wait(300);
+    const tv = () => q('.text-view');
+    rec(w.getComputedStyle(tv()).maxWidth === '720px', '默认正文栏宽 720px', w.getComputedStyle(tv()).maxWidth);
+    rec(!!q('#widthSeg'), '设置里有栏宽三档');
+    q('#widthSeg button[data-width="620"]').click();
+    await wait(200);
+    rec(st.readWidth === 620, '点「窄」→ 620px', st.readWidth);
+    rec(w.getComputedStyle(tv()).maxWidth === '620px', '窄档真的作用到正文', w.getComputedStyle(tv()).maxWidth);
+    rec(lsJSON('abf_settings').readWidth === 620, '栏宽写进设置存档');
+    q('#widthSeg button[data-width="880"]').click();
+    await wait(200);
+    rec(w.getComputedStyle(tv()).maxWidth === '880px', '宽档真的作用到正文', w.getComputedStyle(tv()).maxWidth);
+    rec(q('#widthSeg button[data-width="880"]').classList.contains('active'), '当前档位高亮');
+    q('#widthSeg button[data-width="720"]').click();
+    await wait(150);
+    rec(w.getComputedStyle(tv()).maxWidth === '720px', '切回标准档');
+    rec(w.normalizeReadWidth(999) === 720 && w.normalizeReadWidth(null) === 720, '非法值回落默认 720');
+
+    // 11d 切页过渡：极短淡入，且尊重系统「减少动态效果」
+    w.switchView('stats');
+    await wait(60);
+    const anim = w.getComputedStyle(q('#viewStats'));
+    rec(anim.animationName === 'viewIn', '切页有淡入动画', anim.animationName);
+    const dur = parseFloat(anim.animationDuration) || 0;
+    rec(dur > 0 && dur <= 0.3, '动画时长够短不拖沓', anim.animationDuration);
+    const cssText = [...doc.querySelectorAll('style')].map(s => s.textContent).join('\n');
+    rec(/prefers-reduced-motion[^{]*\{[^}]*\.view\.active\{animation:none\}/.test(cssText), '尊重系统「减少动态效果」设置');
+
+    st.stats = savedStats;
+    w.renderStats();
+
+    // ===== 12. 音色选择器：自绘面板替代原生 select =====
+    // 无头浏览器没有语音，注入一组仿真音色（三种语言 + 在线/本地各若干）
+    const mockVoices = [
+      { name: 'Microsoft HiuGaai Online (Natural) - Chinese (Cantonese Traditional)', lang: 'zh-HK', localService: false, voiceURI: 'mock-hk-1' },
+      { name: 'Microsoft HiuMaan Online (Natural) - Chinese (Hong Kong SAR)', lang: 'zh-HK', localService: false, voiceURI: 'mock-hk-2' },
+      { name: 'Microsoft WanLung Online (Natural) - Chinese (Hong Kong SAR)', lang: 'zh-HK', localService: false, voiceURI: 'mock-hk-3' },
+      { name: 'Microsoft Xiaoxiao Online (Natural) - Chinese (Mainland)', lang: 'zh-CN', localService: false, voiceURI: 'mock-cn-1' },
+      { name: 'Microsoft Yunxi Online (Natural) - Chinese (Mainland)', lang: 'zh-CN', localService: false, voiceURI: 'mock-cn-2' },
+      { name: 'Microsoft Xiaobei Online (Natural) - Chinese (Northeastern Mandarin)', lang: 'zh-CN-liaoning', localService: false, voiceURI: 'mock-cn-3' },
+      { name: 'Microsoft HsiaoChen Online (Natural) - Chinese (Taiwan)', lang: 'zh-TW', localService: false, voiceURI: 'mock-tw-1' },
+      { name: 'Microsoft Huihui - Chinese (Simplified, PRC)', lang: 'zh-CN', localService: true, voiceURI: 'mock-cn-l1' },
+      { name: 'Microsoft Yaoyao - Chinese (Simplified, PRC)', lang: 'zh-CN', localService: true, voiceURI: 'mock-cn-l2' },
+      { name: 'Sin-Ji', lang: 'zh-HK', localService: true, voiceURI: 'mock-hk-l1' },
+      { name: 'Microsoft Aria Online (Natural) - English (United States)', lang: 'en-US', localService: false, voiceURI: 'mock-en-1' },
+      { name: 'Samantha', lang: 'en-US', localService: true, voiceURI: 'mock-en-l1' },
+    ];
+    try { Object.defineProperty(w.speechSynthesis, 'getVoices', { value: () => mockVoices, configurable: true }); }
+    catch (e) { try { w.speechSynthesis.getVoices = () => mockVoices; } catch (_) {} }
+    w.loadVoices();
+    await wait(300);
+
+    rec(!!q('#voiceBtn'), '底栏是自绘音色按钮');
+    const nativeSel = q('#voiceSel');
+    rec(!!nativeSel && nativeSel.className.indexOf('voice-native') >= 0, '原生 select 只留作取值，已移出视觉');
+    rec(nativeSel.options.length === mockVoices.length, '原生 select 仍同步全部音色（兼容老逻辑）', nativeSel.options.length);
+
+    // 短名与语言标签的人话化
+    const meta = w.__abf.voiceMeta({ name: 'Microsoft HiuGaai Online (Natural) - Chinese (Cantonese Traditional)', lang: 'zh-HK', localService: false });
+    rec(meta.code === 'HiuGaai', '从长名里拆出短名', meta.code);
+    rec(w.__abf.langLabel('zh-HK') === '粤语（香港）', '语言标签转成中文', w.__abf.langLabel('zh-HK'));
+    rec(w.__abf.langLabel('xx-YY') === 'xx-YY', '未知语言回退原始标签');
+
+    const btnText = q('#voiceBtnText').textContent;
+    rec(/Xiaoxiao/.test(btnText) && /在线/.test(btnText), '按钮显示短名 + 在线/本地标记', btnText.trim());
+
+    // 打开面板
+    q('#voiceBtn').click();
+    await wait(300);
+    const pop = q('#voicePop');
+    rec(!!pop && !pop.classList.contains('hidden'), '点按钮展开音色面板');
+    rec(q('#voiceBtn').getAttribute('aria-expanded') === 'true', '展开时 aria-expanded 同步');
+    const pr = pop.getBoundingClientRect(), br = q('#voiceBtn').getBoundingClientRect();
+    rec(pr.bottom <= br.top && br.top - pr.bottom >= 4 && br.top - pr.bottom <= 16, '面板贴在按钮上方且留出间隙',
+      Math.round(br.top - pr.bottom) + 'px');
+    rec(pr.width <= doc.documentElement.clientWidth && pr.left >= 0 && pr.right <= doc.documentElement.clientWidth + 0.5,
+      '面板不超出视口宽度', Math.round(pr.width) + 'px');
+
+    const groups = qa('#voiceList .voice-group').map(g => g.textContent);
+    rec(groups.some(t => /在线/.test(t)) && groups.some(t => /本地/.test(t)), '按在线 / 本地分组', groups.length + ' 组');
+    rec(groups.some(t => /其他语言/.test(t)), '非中文音色归到「其他语言」');
+    rec(qa('#voiceList .voice-row').length === mockVoices.length, '列出全部可选音色', qa('#voiceList .voice-row').length);
+    const actRow = q('#voiceList .voice-row.active');
+    rec(!!actRow && actRow.getAttribute('aria-selected') === 'true', '当前音色所在行有选中态');
+
+    // 搜索
+    const search = q('#voiceSearch');
+    search.value = '粤语';
+    search.dispatchEvent(new w.Event('input', { bubbles: true }));
+    await wait(200);
+    const yue = qa('#voiceList .voice-row');
+    rec(yue.length === 4, '搜索「粤语」只剩粤语音色', yue.length);
+    rec(yue.every(r => /粤语/.test(r.textContent)), '搜索结果确实都命中粤语');
+    rec(/匹配 4 \/ 共 12 个/.test(q('#voiceCount').textContent), '结果计数显示匹配数', q('#voiceCount').textContent);
+
+    search.value = 'zzz';
+    search.dispatchEvent(new w.Event('input', { bubbles: true }));
+    await wait(200);
+    rec(!!q('#voiceList .voice-empty'), '搜不到时给空提示');
+    search.value = '';
+    search.dispatchEvent(new w.Event('input', { bubbles: true }));
+    await wait(200);
+    rec(qa('#voiceList .voice-row').length === mockVoices.length, '清空搜索恢复全部');
+
+    // 选中一行
+    const target = qa('#voiceList .voice-row').find(r => r.dataset.uri === 'mock-cn-l2');
+    target.click();
+    await wait(250);
+    rec(st.voiceURI === 'mock-cn-l2', '点一行即切换音色', st.voiceURI);
+    rec(lsJSON('abf_settings').voiceURI === 'mock-cn-l2', '音色写进设置存档');
+    rec(/Yaoyao/.test(q('#voiceBtnText').textContent) && /本地/.test(q('#voiceBtnText').textContent), '按钮跟着更新为本地音色');
+    rec(pop.classList.contains('hidden'), '选完自动收起');
+
+    // Esc 关闭
+    q('#voiceBtn').click();
+    await wait(200);
+    doc.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await wait(200);
+    rec(pop.classList.contains('hidden'), 'Esc 关闭面板');
+    rec(!!q('#voiceUseLocal'), '面板底部有「用本地音色」入口');
+
+    // ===== 13. 连续朗读：读完一章自动进入下一章 =====
+    // 上一段注入的是假音色对象，赋给 u.voice 会抛错；这里先清掉，专测连读逻辑
+    st.voices = []; st.voiceURI = '';
+    w.stopPlayback();
+
+    rec(!w.speakable('”'), '孤立的右引号算不可读，不该交给 TTS');
+    rec(!w.speakable('——'), '破折号算不可读');
+    rec(w.speakable('王小明'), '正常句子可读');
+    rec(w.speakable('2026'), '纯数字可读');
+    rec(w.speakable('Hello'), '英文可读');
+    rec(w.utterBudgetMs('短句', 1) >= 8000, '看门狗预算有下限', w.utterBudgetMs('短句', 1) + 'ms');
+    rec(w.utterBudgetMs('长'.repeat(1200), 1) === 300000, '超长句预算封顶', w.utterBudgetMs('长'.repeat(1200), 1) + 'ms');
+    rec(w.utterBudgetMs('长'.repeat(60), 2) < w.utterBudgetMs('长'.repeat(60), 1), '倍速越快预算越短');
+
+    // 可控假语音：不装它就只能等真实引擎，而无头环境既没有语音也不会回 onend
+    const synth = w.speechSynthesis;
+    const fake = { spoken: [], q: [], cur: null, timer: null, stall: false, paused: false, delay: 30 };
+    const fpump = () => {
+      if (fake.cur || fake.paused) return;
+      const u = fake.q.shift(); if (!u) return;
+      fake.cur = u;
+      if (fake.stall) return;   // 模拟引擎卡死：既不 onend 也不 onerror
+      fake.timer = setTimeout(() => {
+        fake.timer = null; fake.cur = null;
+        try { u.onend && u.onend({}); } catch (e) {}
+        fpump();
+      }, fake.delay);
+    };
+    synth.speak = (u) => { fake.spoken.push(u.text); fake.q.push(u); fpump(); };
+    synth.cancel = () => { fake.q.length = 0; fake.cur = null; if (fake.timer) { clearTimeout(fake.timer); fake.timer = null; } };
+    synth.pause = () => { fake.paused = true; };
+    synth.resume = () => { fake.paused = false; fpump(); };
+    synth.getVoices = () => [];
+
+    const b3Title = '连读书' + Date.now();
+    w.addBook('第一章 甲\n\n甲一。\n”\n甲二。\n\n第二章 乙\n\n乙一。\n乙二。', b3Title, 'novel');
+    await wait(400);
+    const b3 = st.books.find(x => x.title === b3Title);
+    rec(!!b3, '连读用样本书已建立');
+    w.loadBook(b3.id);
+    w.switchView('reader');
+    await wait(300);
+    const cbs = st.currentBook.chapters;
+    rec(cbs.length === 2, '样本书切成两章', cbs.length);
+    rec(cbs[0].sentences.length === 3 && cbs[0].sentences[1] === '”', '第二章前有一句孤立的右引号', JSON.stringify(cbs[0].sentences));
+
+    // 13a 读完本章最后一句 → 自动进入下一章
+    w.gotoSentence(0, 2, false);
+    await wait(100);
+    w.togglePlay();
+    const crossed = await until(() => st.curChapter === 1, 4000);
+    rec(crossed, '读到章末自动进入下一章', 'ch=' + st.curChapter);
+    rec(/已进入/.test(q('#status').textContent), '跨章时状态栏给出提示', q('#status').textContent);
+    rec(!!q('.chapter-heading') && /第二章|乙/.test(q('.chapter-heading').textContent), '正文区域真的换成了新章',
+      q('.chapter-heading').textContent);
+    // 续读要断言"下一章第一句真的被念出来"，不能只看 playing：
+    // 样本书两章都很短，跨章瞬间就可能把整本读完
+    const kept = await until(() => fake.spoken.some(t => /乙一/.test(t)), 3000);
+    rec(kept, '跨章后把下一章第一句继续读了出来，没有停下');
+    w.stopPlayback();
+    await wait(150);
+
+    // 13b 孤立的右引号被跳过，不送进 TTS
+    fake.spoken.length = 0;
+    w.gotoSentence(0, 1, false);
+    await wait(80);
+    w.togglePlay();
+    const skipped = await until(() => st.curChapter === 1 || st.curSentence > 1, 3000);
+    rec(skipped, '纯标点句被跳过继续往下读', 'ch=' + st.curChapter + ' si=' + st.curSentence);
+    await wait(400);   // 跳过之后还要走完 goto 的 60ms 延迟才真正开口
+    rec(fake.spoken.indexOf('”') < 0, '孤立右引号没有送进语音引擎', JSON.stringify(fake.spoken.slice(0, 3)));
+    rec(fake.spoken.length > 0 && w.speakable(fake.spoken[0]), '跳过之后读的是真正的句子', fake.spoken[0]);
+    w.stopPlayback();
+    await wait(150);
+
+    // 13c 引擎卡死（不回 onend）时看门狗兜底推进
+    w.setUtterGuardMax(300);
+    fake.stall = true;
+    fake.spoken.length = 0;
+    w.gotoSentence(1, 0, false);
+    await wait(80);
+    w.togglePlay();
+    const rescued = await until(() => st.curChapter === 2 || st.curSentence > 0, 3000);
+    rec(rescued, '引擎不回 onend 时看门狗仍在推进，不会死锁在一句');
+    fake.stall = false;
+    w.setUtterGuardMax(0);
+    w.stopPlayback();
+    await wait(150);
+
+    // 13d 最后一句读完 → 停止并明确告知
+    const lastCh = cbs.length - 1;
+    w.gotoSentence(lastCh, cbs[lastCh].sentences.length - 1, false);
+    await wait(80);
+    w.togglePlay();
+    const ended = await until(() => st.playing === false, 4000);
+    rec(ended, '读完最后一句自动停止');
+    rec(/读完/.test(q('#status').textContent), '停止时明确告知全书已读完', q('#status').textContent);
+
+  } catch (e) {
+    rec(false, '测试中断：' + (e && e.message));
+  }
+  const failed = results.filter(r => !r.ok).length;
+  lines.push('');
+  lines.push('==== ' + (failed ? 'FAILED ' + failed + ' 项 / ' : 'ALL PASS / ') + results.length + ' 项 ====');
+  paint();
+  document.title = failed ? 'DONE FAIL' : 'DONE OK';
+})();
+</script>
+</body>
+</html>

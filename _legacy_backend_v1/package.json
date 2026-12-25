@@ -1,0 +1,13 @@
+{
+  "name": "audiobook-reader",
+  "version": "0.1.0",
+  "description": "有声书自由 - 本地小说朗读器（TXT 转有声书，Edge TTS 驱动）",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "edge-tts": "1.0.1"
+  }
+}

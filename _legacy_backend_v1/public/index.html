@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>有声书自由 · 本地小说朗读器</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">📚 有声书自由</div>
+    <div class="actions">
+      <button id="btnOpen" class="btn">打开 TXT</button>
+      <select id="encodingSel" class="select" title="文本编码">
+        <option value="auto">编码：自动</option>
+        <option value="utf-8">UTF-8</option>
+        <option value="gbk">GBK</option>
+      </select>
+      <button id="btnPaste" class="btn">粘贴文本</button>
+      <button id="btnCorrections" class="btn">纠音词表</button>
+      <button id="btnListen" class="btn">听力模式</button>
+      <input type="file" id="fileInput" accept=".txt,.text" hidden>
+    </div>
+  </header>
+
+  <main class="layout">
+    <aside class="sidebar">
+      <div class="panel">
+        <div class="panel-title">书架</div>
+        <div id="shelf" class="shelf"></div>
+      </div>
+      <div class="panel grow">
+        <div class="panel-title">目录</div>
+        <div id="toc" class="toc"></div>
+      </div>
+    </aside>
+
+    <section class="reader">
+      <div id="bookTitle" class="book-title"></div>
+      <div id="textView" class="text-view"></div>
+      <div id="emptyHint" class="empty-hint">
+        点击右上角「打开 TXT」导入你喜欢的小说，开始把它变成有声书 🎧
+      </div>
+    </section>
+  </main>
+
+  <footer class="player">
+    <div class="player-controls">
+      <button id="btnPrev" class="btn icon" title="上一句">⏮</button>
+      <button id="btnPlay" class="btn icon play" title="播放/暂停">▶</button>
+      <button id="btnNext" class="btn icon" title="下一句">⏭</button>
+    </div>
+    <div id="progressWrap" class="progress-wrap" title="点击跳转">
+      <div id="progressBar" class="progress-bar"></div>
+    </div>
+    <span id="progressText" class="progress-text">—</span>
+    <label class="speed-ctl">语速
+      <input type="range" id="speed" min="0.5" max="2" step="0.1" value="1">
+      <span id="speedVal">1.0x</span>
+    </label>
+    <label class="voice-ctl">音色
+      <select id="voiceSel" class="select"></select>
+    </label>
+    <button id="btnBookmark" class="btn" title="添加书签">🔖 书签</button>
+    <span id="status" class="status"></span>
+  </footer>
+
+  <!-- 纠音词表 弹窗 -->
+  <div id="corrModal" class="modal hidden">
+    <div class="modal-box">
+      <div class="modal-head">
+        <span>纠音词表（弱方案 · 多音字/专有名词）</span>
+        <button class="btn close" data-close="corrModal">✕</button>
+      </div>
+      <div class="modal-help">
+        为容易读错的<strong>词</strong>指定正确读音（SAPI 音素）。示例：词「银行」读音填 <code>x ing2</code>；
+        词「银行」优先于单字「行」，避免冲突。留空则不影响。后续将加强为内置多音字词典。
+      </div>
+      <div id="corrList" class="corr-list"></div>
+      <div class="modal-foot">
+        <button id="btnAddCorr" class="btn">+ 添加一条</button>
+        <button id="btnSaveCorr" class="btn primary">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 粘贴文本 弹窗 -->
+  <div id="pasteModal" class="modal hidden">
+    <div class="modal-box">
+      <div class="modal-head">
+        <span>粘贴文本</span>
+        <button class="btn close" data-close="pasteModal">✕</button>
+      </div>
+      <input id="pasteTitle" class="input" placeholder="书名（可选）">
+      <textarea id="pasteArea" class="textarea" placeholder="把小说正文粘贴到这里…"></textarea>
+      <div class="modal-foot">
+        <button id="btnImportPaste" class="btn primary">导入</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

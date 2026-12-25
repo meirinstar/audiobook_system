@@ -1,0 +1,145 @@
+:root {
+  --bg: #f6f7fb;
+  --panel: #ffffff;
+  --ink: #1f2330;
+  --muted: #6b7280;
+  --line: #e6e8ef;
+  --brand: #4f46e5;
+  --brand-soft: #eef0ff;
+  --active: #fff3d6;
+  --active-line: #f5b400;
+  --shadow: 0 1px 3px rgba(0,0,0,.06), 0 6px 18px rgba(0,0,0,.04);
+}
+
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  font-family: -apple-system, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+  background: var(--bg);
+  color: var(--ink);
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  overflow: hidden;
+}
+
+/* 顶栏 */
+.topbar {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 10px 16px; background: var(--panel);
+  border-bottom: 1px solid var(--line); gap: 12px;
+}
+.brand { font-weight: 700; font-size: 18px; letter-spacing: .5px; }
+.actions { display: flex; gap: 8px; flex-wrap: wrap; }
+
+.btn {
+  border: 1px solid var(--line); background: #fff; color: var(--ink);
+  padding: 7px 12px; border-radius: 8px; cursor: pointer; font-size: 13px;
+  transition: .15s;
+}
+.btn:hover { border-color: var(--brand); color: var(--brand); }
+.btn.primary { background: var(--brand); color: #fff; border-color: var(--brand); }
+.btn.primary:hover { opacity: .92; color: #fff; }
+.btn.icon { font-size: 16px; width: 40px; height: 36px; display: inline-flex; align-items: center; justify-content: center; }
+.btn.icon.play { background: var(--brand); color: #fff; border-color: var(--brand); width: 46px; }
+.btn.close { padding: 4px 9px; }
+
+.select {
+  border: 1px solid var(--line); border-radius: 8px; padding: 7px 8px;
+  background: #fff; font-size: 13px; color: var(--ink); cursor: pointer;
+}
+
+/* 布局 */
+.layout { flex: 1; display: flex; min-height: 0; }
+.sidebar {
+  width: 260px; border-right: 1px solid var(--line); background: var(--panel);
+  display: flex; flex-direction: column; min-height: 0;
+}
+.panel { padding: 12px; border-bottom: 1px solid var(--line); }
+.panel.grow { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.panel-title { font-size: 12px; color: var(--muted); margin-bottom: 8px; font-weight: 600; }
+
+.shelf { display: flex; flex-direction: column; gap: 6px; max-height: 140px; overflow: auto; }
+.shelf-item {
+  padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; cursor: pointer;
+  font-size: 13px; display: flex; justify-content: space-between; gap: 6px;
+}
+.shelf-item:hover { border-color: var(--brand); }
+.shelf-item.active { background: var(--brand-soft); border-color: var(--brand); }
+.shelf-empty { font-size: 12px; color: var(--muted); }
+
+.toc { overflow: auto; flex: 1; display: flex; flex-direction: column; gap: 2px; }
+.toc-item {
+  padding: 7px 10px; border-radius: 7px; cursor: pointer; font-size: 13px;
+  color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.toc-item:hover { background: var(--brand-soft); }
+.toc-item.active { background: var(--brand); color: #fff; }
+
+/* 阅读区 */
+.reader { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; }
+.book-title { padding: 14px 28px 6px; font-size: 17px; font-weight: 700; }
+.text-view {
+  flex: 1; overflow: auto; padding: 8px 28px 40px; line-height: 2.1;
+  font-size: 18px; white-space: pre-wrap; word-break: break-word;
+}
+.sentence { border-radius: 5px; padding: 1px 2px; cursor: pointer; transition: background .2s; }
+.sentence:hover { background: #f0f1f8; }
+.sentence.active {
+  background: var(--active); box-shadow: inset 0 -3px 0 var(--active-line);
+}
+.empty-hint {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  color: var(--muted); font-size: 15px; padding: 40px; text-align: center;
+}
+
+/* 听力模式 */
+body.listening .sentence { visibility: hidden; }
+body.listening .text-view { filter: blur(0); }
+body.listening .book-title::after {
+  content: " 🎧 听力模式（仅听，不显示正文）"; color: var(--brand); font-size: 13px; font-weight: 500;
+}
+
+/* 播放器 */
+.player {
+  display: flex; align-items: center; gap: 14px; padding: 10px 18px;
+  background: var(--panel); border-top: 1px solid var(--line); flex-wrap: wrap;
+}
+.player-controls { display: flex; gap: 6px; }
+.progress-wrap {
+  flex: 1; min-width: 160px; height: 8px; background: var(--line); border-radius: 99px; cursor: pointer; overflow: hidden;
+}
+.progress-bar { height: 100%; width: 0%; background: var(--brand); }
+.progress-text { font-size: 12px; color: var(--muted); min-width: 64px; text-align: center; }
+.speed-ctl, .voice-ctl { font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+.speed-ctl input { width: 110px; }
+.status { font-size: 12px; color: var(--brand); min-width: 80px; }
+
+/* 弹窗 */
+.modal {
+  position: fixed; inset: 0; background: rgba(20,22,34,.45);
+  display: flex; align-items: center; justify-content: center; z-index: 50;
+}
+.modal.hidden { display: none; }
+.modal-box {
+  background: #fff; border-radius: 14px; width: min(560px, 92vw); max-height: 86vh;
+  overflow: auto; box-shadow: var(--shadow); padding: 18px;
+}
+.modal-head { display: flex; justify-content: space-between; align-items: center; font-weight: 700; margin-bottom: 10px; }
+.modal-help { font-size: 12.5px; color: var(--muted); background: var(--brand-soft); padding: 10px 12px; border-radius: 8px; margin-bottom: 12px; line-height: 1.7; }
+.modal-help code { background: #fff; padding: 1px 5px; border-radius: 4px; border: 1px solid var(--line); }
+.corr-list { display: flex; flex-direction: column; gap: 8px; }
+.corr-row { display: flex; gap: 8px; align-items: center; }
+.corr-row input { flex: 1; padding: 8px; border: 1px solid var(--line); border-radius: 8px; font-size: 13px; }
+.corr-row .del { border: none; background: #fff0f0; color: #d33; border-radius: 8px; padding: 8px 10px; cursor: pointer; }
+.modal-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+.input, .textarea {
+  width: 100%; border: 1px solid var(--line); border-radius: 8px; padding: 10px; font-size: 14px;
+  font-family: inherit; margin-bottom: 10px;
+}
+.textarea { min-height: 260px; resize: vertical; line-height: 1.7; }
+
+@media (max-width: 720px) {
+  .sidebar { width: 180px; }
+  .text-view { font-size: 16px; padding: 8px 16px 30px; }
+}

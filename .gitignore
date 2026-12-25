@@ -1,0 +1,14 @@
+# 依赖（本地安装，不入库）
+node_modules/
+_legacy_backend_v1/node_modules/
+
+# 运行日志
+*.log
+
+# 本地历史备份（含早期演示文本，仅作本地回退安全网，不进公开仓库）
+_backups/
+
+# WorkBuddy 本地元数据与临时截图；只保留 memory 里的工作日志
+.workbuddy/*
+!.workbuddy/memory/
+!.workbuddy/memory/**
